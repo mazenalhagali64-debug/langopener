@@ -1,0 +1,193 @@
+name: Build APK
+
+# ارفع ملف .html أو .zip على الريبو (بالجذر أو داخل مجلد input) وبيتحول لـ APK لحاله.
+# الاسم = اسم الملف، أو اكتب الاسم داخل ملف app-name.txt بالجذر.
+# بعد البناء: الـ APK بيطلع في Releases والملف المرفوع بينحذف.
+
+on:
+  push:
+    paths:
+      - '*.html'
+      - '*.zip'
+      - 'input/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KS_PASS: warsha-keystore-2026
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find latest uploaded file
+        id: f
+        run: |
+          shopt -s nullglob nocaseglob
+          best=""; bt=0
+          for f in *.html *.zip input/*.html input/*.zip; do
+            [ -f "$f" ] || continue
+            t=$(git log -1 --format=%ct -- "$f")
+            if [ "${t:-0}" -ge "$bt" ]; then bt="${t:-0}"; best="$f"; fi
+          done
+          if [ -z "$best" ]; then
+            echo "found=0" >> "$GITHUB_OUTPUT"
+            echo "ما في ملف html أو zip"
+          else
+            echo "found=1" >> "$GITHUB_OUTPUT"
+            echo "SRC=$best" >> "$GITHUB_ENV"
+            echo "Building from: $best"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.f.outputs.found == '1'
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        if: steps.f.outputs.found == '1'
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Prepare web files and app info
+        if: steps.f.outputs.found == '1'
+        run: |
+          python3 - <<'PY'
+          import os, re, json, hashlib, shutil, zipfile
+          src = os.environ['SRC']
+          W = os.path.join(os.environ['RUNNER_TEMP'], 'build')
+          www = os.path.join(W, 'www')
+          shutil.rmtree(W, ignore_errors=True)
+          os.makedirs(www)
+
+          name = os.path.splitext(os.path.basename(src))[0]
+          if os.path.exists('app-name.txt'):
+              n = open('app-name.txt', encoding='utf-8').read().strip().splitlines()
+              if n and n[0].strip():
+                  name = n[0].strip()
+          name = name.strip() or 'App'
+
+          if src.lower().endswith('.zip'):
+              tmp = os.path.join(W, 'zip')
+              with zipfile.ZipFile(src) as z:
+                  z.extractall(tmp)
+              shutil.rmtree(os.path.join(tmp, '__MACOSX'), ignore_errors=True)
+              root = None
+              for d, _, files in os.walk(tmp):
+                  if 'index.html' in files:
+                      if root is None or len(d) < len(root):
+                          root = d
+              if root is None:
+                  raise SystemExit('الزيب ما فيه index.html')
+              for item in os.listdir(root):
+                  shutil.move(os.path.join(root, item), os.path.join(www, item))
+          else:
+              shutil.copy(src, os.path.join(www, 'index.html'))
+
+          slug = re.sub(r'[^A-Za-z0-9]+', '-', name).strip('-') or 'app'
+          appid = 'com.webapp.a' + hashlib.md5(name.encode('utf-8')).hexdigest()[:10]
+          json.dump({
+              'appId': appid,
+              'appName': name,
+              'webDir': 'www',
+              'server': {'androidScheme': 'https'},
+          }, open(os.path.join(W, 'capacitor.config.json'), 'w', encoding='utf-8'), ensure_ascii=False)
+
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as e:
+              e.write(f'BUILD_DIR={W}\nAPP_NAME={name}\nAPP_ID={appid}\nSLUG={slug}\n')
+          print('App:', name, appid)
+          PY
+
+      - name: Create Android project
+        if: steps.f.outputs.found == '1'
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          npm init -y >/dev/null
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap add android
+          npx cap sync android
+
+      - name: Add permissions and version
+        if: steps.f.outputs.found == '1'
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          perms = [
+            'INTERNET', 'ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE',
+            'CAMERA', 'RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS',
+            'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION',
+            'READ_EXTERNAL_STORAGE', 'READ_MEDIA_IMAGES', 'READ_MEDIA_VIDEO', 'READ_MEDIA_AUDIO',
+            'VIBRATE', 'POST_NOTIFICATIONS', 'WAKE_LOCK',
+          ]
+          add = ''
+          for x in perms:
+              tag = 'android.permission.' + x
+              if tag not in s:
+                  add += f'    <uses-permission android:name="{tag}" />\n'
+          add += '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n'
+          add += '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n'
+          add += '    <uses-feature android:name="android.hardware.location.gps" android:required="false" />\n'
+          s = s.replace('</manifest>', add + '</manifest>')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+          sed -i "s/versionCode 1/versionCode ${GITHUB_RUN_NUMBER}/" android/app/build.gradle
+
+      - name: Build release APK
+        if: steps.f.outputs.found == '1'
+        working-directory: ${{ env.BUILD_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign APK
+        if: steps.f.outputs.found == '1'
+        run: |
+          mkdir -p keystore
+          KS="$GITHUB_WORKSPACE/keystore/release.jks"
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -alias key -keyalg RSA -keysize 2048 \
+              -validity 36500 -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=WebApp"
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          UNSIGNED=$(ls "$BUILD_DIR"/android/app/build/outputs/apk/release/*.apk | head -1)
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" "$BUILD_DIR/aligned.apk"
+          OUT="$GITHUB_WORKSPACE/${SLUG}-v${GITHUB_RUN_NUMBER}.apk"
+          "$BT/apksigner" sign --ks "$KS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" --out "$OUT" "$BUILD_DIR/aligned.apk"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        if: steps.f.outputs.found == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${GITHUB_RUN_NUMBER}" "$OUT" \
+            --title "$APP_NAME" \
+            --notes "تطبيق: $APP_NAME — رقم النسخة ${GITHUB_RUN_NUMBER}"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.f.outputs.found == '1'
+        with:
+          name: apk
+          path: ${{ env.OUT }}
+
+      - name: Delete source file and save keystore
+        if: steps.f.outputs.found == '1'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -f -- "$SRC"
+          git add keystore
+          git commit -m "build done, removed source [skip ci]"
+          git push
